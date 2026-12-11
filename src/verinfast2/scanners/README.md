@@ -112,10 +112,28 @@ a scan that never ran must not look alike (`F18`).
 
 ## The findings engine is a binary
 
-Opengrep is not a PyPI package, so it may be absent. A missing engine is a
-**failure**, not a skip: findings were asked for and there are none, and the
-operator has an install problem. How the binary ships is action item 19 in
-the dependency review, still open.
+Opengrep is not a PyPI package, so `pip install` cannot bring it along. The
+agent therefore installs it itself (`engine.py`, closing action item 19 of
+the dependency review): when `opengrep` is not on `PATH`, it downloads the
+**pinned** release (1.30.0) for this platform from Opengrep's GitHub releases,
+checks the bytes against the SHA-256 pinned in `engine.py`, runs
+`--version` once, and caches it under `cache_dir` (or the scan's `work_dir`).
+Nothing unverified is ever made executable, and a cached copy is re-hashed
+before each use.
+
+- An `opengrep` already on `PATH` always wins.
+- An explicitly named engine (`FindingsScanner(engine=...)`) is never
+  swapped for a download.
+- `code.install_engine = False` turns the download off for air-gapped
+  installs that ship the binary themselves.
+- The pin is 1.30.0, not 2.x: 2.1.0 rejects the shipped `jsp-likely-xss`
+  join rule and exits 4. Moving to 2.x is a ruleset change first.
+- `scripts/check_opengrep_pins.py` compares the pins with the digests GitHub
+  publishes for the release. Run it whenever the version changes.
+
+A missing engine that could not be installed is still a **failure**, not a
+skip, and its reason says why (no build for this platform, the digest did not
+match, the download failed): findings were asked for and there are none.
 
 Tests use a stub engine — a small executable that behaves like the real one —
 so the argv, the `cwd` and the environment are exercised end to end without

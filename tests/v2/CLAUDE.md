@@ -25,6 +25,10 @@
   pass — a scanner that needs the network in a test is a scanner that will
   make a customer's scan phone out. Inject an `httpx.MockTransport` or a
   client with `enabled=False`.
+- **`test_engine_install.py` serves "releases" from an `httpx.MockTransport`**
+  and pins a stand-in engine's own SHA-256 in place of the real asset's.
+  The digest-mismatch and tampered-cache tests are the proof that nothing
+  unverified is ever run — never loosen them to make a pin bump pass.
 - **`subprocess` is monkeypatched to fail in the dependency tests.** That is
   the test proving no package manager is ever run (`S7`); it is not
   incidental.

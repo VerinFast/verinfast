@@ -56,6 +56,13 @@ class CodeConfig(BaseModel):
     #: (`S7`). Lockfile parsing covers most of what it bought.
     allow_package_manager_execution: bool = False
 
+    #: When the findings engine (Opengrep) is not on ``PATH``, download the
+    #: pinned, SHA-256-verified release into ``cache_dir`` (or the scan's
+    #: ``work_dir``) and use that. Off for air-gapped installs that ship the
+    #: binary themselves; a missing engine is then a FAILED findings result.
+    #: See :mod:`verinfast2.scanners.engine`.
+    install_engine: bool = True
+
 
 class PrivacyConfig(BaseModel):
     """What is allowed to leave the machine."""
@@ -155,6 +162,9 @@ class ScanConfig(BaseModel):
     #: request per dependency, so this is not the subprocess budget. v1 used
     #: ``timeout=None``, which lets a stalled registry hang a scan forever.
     registry_timeout_seconds: float = 10.0
+
+    #: Ceiling for the one-time download of the findings engine (~160 MB).
+    engine_download_timeout_seconds: float = 900.0
 
     def for_library(self) -> ScanConfig:
         """A copy with every interactive or ambient behaviour disabled.

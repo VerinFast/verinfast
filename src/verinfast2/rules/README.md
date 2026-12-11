@@ -28,8 +28,11 @@ Shipping a pinned, MIT-licensed set fixes all three.
 fork of Semgrep CE. It reads this exact rule format and emits the same JSON,
 so the ATD v3 findings contract is unaffected.
 
-Verified on this corpus: Opengrep 1.27.1 loads all 157 rules with **zero**
-parse errors. Semgrep 1.152.0 rejects 12 of them (`Invalid pattern for Java`
+Verified on this corpus: Opengrep 1.27.1 and 1.30.0 load all 157 rules with
+**zero** parse errors. 1.30.0 is the version the agent installs itself
+(`scanners/engine.py`). Opengrep 2.1.0 does **not**: it rejects
+`generic/jsp-likely-xss.yaml` (a `join` rule) as `missing languages` and exits
+4, so the agent stays on 1.x until the ruleset loads under 2.x. Semgrep 1.152.0 rejects 12 of them (`Invalid pattern for Java`
 on annotation-on-class patterns) and consequently misses their findings.
 
 ## Updating

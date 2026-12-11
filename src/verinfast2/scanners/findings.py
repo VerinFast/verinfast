@@ -38,11 +38,13 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
 from verinfast2.core.context import ScanContext
 from verinfast2.models import Artifact, ArtifactResult, Outcome, ScanTarget
+from verinfast2.scanners.engine import EngineInstallError, install_engine
 from verinfast2.scanners.ruleset import (
     ENGINE,
     engine_command,
@@ -71,13 +73,24 @@ class FindingsScanner:
         engine: binary name or path. Injected in tests; defaults to whatever
             :data:`~verinfast2.scanners.ruleset.ENGINE` names on ``PATH``.
         rules_dir: override the shipped ruleset, for tests.
+        installer: fetches the engine when the default one is not on
+            ``PATH`` (:func:`verinfast2.scanners.engine.install_engine`).
+            Injected in tests. Never used for an explicitly named engine —
+            asking for a specific binary and silently getting another would
+            be worse than failing.
     """
 
     artifact = Artifact.FINDINGS
 
-    def __init__(self, engine: str = ENGINE, rules_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        engine: str = ENGINE,
+        rules_dir: Path | None = None,
+        installer: Callable[[ScanContext], Path] = install_engine,
+    ) -> None:
         self._engine = engine
         self._rules_dir = rules_dir
+        self._installer = installer
 
     def enabled(self, ctx: ScanContext) -> bool:
         return ctx.config.code.findings
@@ -91,15 +104,12 @@ class FindingsScanner:
         except (FileNotFoundError, ValueError) as exc:
             return self._failed(target, str(exc))
 
-        if engine_available(self._engine) is None:
+        engine, why = self._locate_engine(ctx)
+        if engine is None:
             # Not a skip: findings were asked for and there are none, which
             # must not look like a clean scan (`F18`). The operator has an
             # install problem and needs to hear about it.
-            return self._failed(
-                target,
-                f"{self._engine} is not installed or not on PATH; no findings "
-                "were collected",
-            )
+            return self._failed(target, f"{why}; no findings were collected")
 
         output = (
             ctx.scratch_for(target.name, "findings", key=target.identity)
@@ -108,7 +118,7 @@ class FindingsScanner:
         # Scan `.`, not an absolute path: the engine puts the path it was
         # given into every finding, and an absolute one leaks the scanning
         # machine's layout into ATD (`S3`). `cwd` makes `.` the target.
-        argv = engine_command(Path("."), output, ruleset, engine=self._engine)
+        argv = engine_command(Path("."), output, ruleset, engine=engine)
 
         try:
             completed = subprocess.run(
@@ -161,6 +171,29 @@ class FindingsScanner:
             outcome=Outcome.OK,
             data=data,
         )
+
+    def _locate_engine(self, ctx: ScanContext) -> tuple[str | None, str]:
+        """The engine to run, or ``(None, reason)``.
+
+        ``PATH`` wins, so an operator who installed Opengrep themselves keeps
+        control of which build runs. Only the default engine is ever
+        downloaded, and only while ``code.install_engine`` is on.
+        """
+        found = engine_available(self._engine)
+        if found is not None:
+            return found, ""
+        if self._engine != ENGINE:
+            return None, f"{self._engine} is not installed or not on PATH"
+        if not ctx.config.code.install_engine:
+            return None, (
+                f"{ENGINE} is not installed or not on PATH, and "
+                "code.install_engine is off"
+            )
+        try:
+            return str(self._installer(ctx)), ""
+        except EngineInstallError as exc:
+            ctx.log.warning("could not install %s: %s", ENGINE, exc)
+            return None, f"{ENGINE} is not installed and installing it failed: {exc}"
 
     def _record_engine_errors(
         self, ctx: ScanContext, target: ScanTarget, data: dict[str, Any]
