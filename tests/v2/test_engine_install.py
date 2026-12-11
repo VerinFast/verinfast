@@ -390,6 +390,22 @@ def test_library_mode_keeps_engine_install_on_by_design():
     assert off.code.install_engine is False
 
 
+def test_the_smoke_test_runs_beside_the_engine_not_in_the_callers_cwd(ctx, monkeypatch):
+    body = engine_bytes()
+    pin(monkeypatch, body)
+    seen: dict = {}
+    real_run = engine_module.subprocess.run
+
+    def recording_run(argv, **kw):
+        seen.update(kw, argv=argv)
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(engine_module.subprocess, "run", recording_run)
+    install_engine(ctx, key=KEY, client=Releases(body).client())
+
+    assert Path(seen["cwd"]) == Path(seen["argv"][0]).parent
+
+
 # -- Windows ------------------------------------------------------------------
 
 

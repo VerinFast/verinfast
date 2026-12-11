@@ -84,11 +84,14 @@ class FindingsScanner:
 
     def __init__(
         self,
-        engine: str = ENGINE,
+        engine: str | None = None,
         rules_dir: Path | None = None,
         installer: Callable[[ScanContext], Path] = install_engine,
     ) -> None:
-        self._engine = engine
+        # Explicit means "the caller named a binary", even if the name is
+        # the default one: that request is never satisfied by a download.
+        self._explicit = engine is not None
+        self._engine = engine or ENGINE
         self._rules_dir = rules_dir
         self._installer = installer
 
@@ -182,7 +185,7 @@ class FindingsScanner:
         found = engine_available(self._engine)
         if found is not None:
             return found, ""
-        if self._engine != ENGINE:
+        if self._explicit:
             return None, f"{self._engine} is not installed or not on PATH"
         if not ctx.config.code.install_engine:
             return None, (

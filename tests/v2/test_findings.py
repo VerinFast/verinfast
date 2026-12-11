@@ -401,6 +401,18 @@ def test_an_explicitly_named_engine_is_never_swapped_for_a_download(target, ctx_
     assert "not installed" in result.error
 
 
+def test_explicitly_naming_the_default_engine_is_still_explicit(
+    target, ctx_for, no_engine_on_path
+):
+    def installer(ctx):  # pragma: no cover - the assertion is that it is not called
+        raise AssertionError("engine='opengrep' asked for that binary, not a download")
+
+    result = FindingsScanner(engine=ENGINE, installer=installer).run(ctx_for(), target)
+
+    assert result.outcome is Outcome.FAILED
+    assert "not installed" in result.error
+
+
 def test_an_engine_on_path_wins_over_installing(
     tmp_path: Path, target, ctx_for, monkeypatch
 ):

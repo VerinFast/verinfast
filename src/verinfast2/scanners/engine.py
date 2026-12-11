@@ -299,6 +299,7 @@ def _smoke_test(exe: Path, timeout: float) -> None:
     try:
         done = subprocess.run(
             [str(exe), "--version"],
+            cwd=exe.parent,
             env=engine_env(),
             capture_output=True,
             text=True,
