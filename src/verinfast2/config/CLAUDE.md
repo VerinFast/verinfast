@@ -16,6 +16,13 @@
 - **Never write the fetched remote config to disk.** It carries the report
   UUID, which is the upload credential. v1 saved it to the working directory
   and never deleted it despite setting `delete_config_after` (`D6`, `S5`).
+- **`code.install_engine` defaults on.** The findings engine downloads
+  itself (pinned, SHA-256-verified, into `cache_dir`/`work_dir`) when it is
+  not on `PATH`; `False` is for installs that ship the binary themselves.
+  It is ours, not an ATD key — ATD's served config never sets it.
+  `for_library()` leaves it on, like `enrich_dependencies` and for the same
+  reason (no engine → no findings); an embedded worker that must not make
+  that one GitHub download sets it off.
 - Dates are `datetime.date`, not f-string-built text. v1 emitted `2026-3-1`.
 - **A malformed value from ATD costs that setting, not the scan.** `_as_date`
   returns `None` on junk and the default applies. A served config is another

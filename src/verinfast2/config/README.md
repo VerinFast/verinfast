@@ -28,6 +28,7 @@ interface, not ours — don't rename them.
 | `privacy.telemetry` | always on, undocumented | **off** | explicit opt-in |
 | `code.allow_package_manager_execution` | always on | **off** | runs arbitrary code from the scanned tree |
 | `code.git_start` | read, then dropped | **honoured** | v1 bug `D1` |
+| `code.install_engine` | — (engine bundled via semgrep) | **on** (also in library mode) | downloads the pinned, hash-verified Opengrep when it is not on `PATH`; embedded callers that must make no outbound call turn it off |
 
 ## Three behaviours the loader gets deliberately right
 

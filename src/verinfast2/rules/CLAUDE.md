@@ -28,6 +28,10 @@
   Both land in `MANIFEST.json`'s `exclude` list rather than being edited out.
 - Record `Ruleset.provenance` in the findings artifact. A finding set nobody
   can attribute to a rule revision is not explainable six months later.
+- **A ruleset change must still load under the pinned engine.** The agent
+  installs Opengrep 1.30.0 (`scanners/engine.py`); 2.x rejects the
+  `jsp-likely-xss` join rule. Check a new or changed rule loads with zero
+  errors under the pin before shipping it.
 - Build the engine's environment with `ruleset.engine_env()`. Opengrep's
   bundled interpreter picks its encoding from the locale and dies with
   `UnicodeDecodeError: 'ascii' codec` on a container with no `LANG`.
