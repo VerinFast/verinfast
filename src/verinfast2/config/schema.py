@@ -180,6 +180,14 @@ class ScanConfig(BaseModel):
         :class:`~verinfast2.dependencies.registry.RegistryClient` for exactly
         what leaves the machine.
 
+        Installing the findings engine (``code.install_engine``) is left on
+        for the same kind of reason: without it an embedded scan on a host
+        that has no Opengrep produces no findings at all. It downloads one
+        pinned, hash-verified release from GitHub, once per ``cache_dir``,
+        and only when the engine is not already on ``PATH``. A worker that
+        must make no outbound call for it ships the binary itself or sets
+        ``code.install_engine=False``.
+
         Turns file writing off unless an ``output_dir`` was named explicitly.
         Without that, "writes nothing to the home directory" would only hold
         by accident — nothing else stops an artifact landing somewhere the

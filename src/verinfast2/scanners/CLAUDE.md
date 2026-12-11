@@ -37,7 +37,13 @@
   loads under it** — 2.1.0 rejects `jsp-likely-xss` (a `join` rule) and
   exits 4, so findings would fail on every scan.
 - **Installed engines go under `cache_dir` or `work_dir`, never `~`** (`L7`,
-  `S15`) — the same rule `stats` follows.
+  `S15`) — the same rule `stats` follows. The path is made absolute: the
+  engine runs with `cwd` = the target.
+- **A bad cache is a miss, never a failed scan.** `cached_engine` returns
+  `None` on any read/decode error or a lost execute bit; `_place` accepts a
+  racing scan's verified install; `_sweep` clears old `v*` versions and
+  staging dirs older than an hour. No connect or read may outlive
+  `engine_download_timeout_seconds`.
 - **Package-manager execution is opt-in and refused when `embedded`.**
   `npm install` / `composer install` / `gem install` run arbitrary code from
   the scanned project's dependency graph (`S7`).

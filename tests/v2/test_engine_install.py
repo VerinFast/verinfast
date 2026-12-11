@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import stat
 import sys
@@ -19,6 +20,7 @@ import pytest
 
 from verinfast2 import ScanConfig
 from verinfast2.core.context import scan_context
+from verinfast2.scanners import engine as engine_module
 from verinfast2.scanners.engine import (
     ASSETS,
     MARKER,
@@ -244,6 +246,148 @@ def test_an_unwritable_cache_is_a_reason_not_a_crash(tmp_path: Path, monkeypatch
     with scan_context(config, log=logging.getLogger("test")) as ctx:
         with pytest.raises(EngineInstallError, match="could not create"):
             install_engine(ctx, key=KEY, client=Releases(b"").client())
+
+
+def test_a_relative_cache_dir_still_gives_an_absolute_engine_path(
+    tmp_path: Path, monkeypatch
+):
+    # The engine runs with cwd set to the target, so a relative path would
+    # be looked up inside the scanned repository.
+    monkeypatch.chdir(tmp_path)
+    config = ScanConfig(cache_dir=Path("rel-cache"), work_dir=Path("rel-work"))
+    with scan_context(config, log=logging.getLogger("test")) as ctx:
+        assert install_root(ctx).is_absolute()
+        assert install_root(ctx).is_relative_to(tmp_path / "rel-cache")
+
+
+def test_a_garbled_marker_is_a_cache_miss_not_a_crash(ctx, monkeypatch):
+    body = engine_bytes()
+    pin(monkeypatch, body)
+    releases = Releases(body)
+    exe = install_engine(ctx, key=KEY, client=releases.client())
+
+    (exe.parent / MARKER).write_bytes(b"\xff\xfe not ascii")
+    again = install_engine(ctx, key=KEY, client=releases.client())
+
+    assert again.read_bytes() == body
+    assert len(releases.requests) == 4, "the garbled cache was replaced"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no execute bit on Windows")
+def test_a_cached_engine_that_lost_its_execute_bit_is_replaced(ctx, monkeypatch):
+    body = engine_bytes()
+    pin(monkeypatch, body)
+    releases = Releases(body)
+    exe = install_engine(ctx, key=KEY, client=releases.client())
+
+    exe.chmod(0o644)
+    again = install_engine(ctx, key=KEY, client=releases.client())
+
+    assert os.access(again, os.X_OK)
+    assert len(releases.requests) == 4
+
+
+def test_a_leftover_file_where_the_install_belongs_is_replaced(ctx, monkeypatch):
+    body = engine_bytes()
+    asset = pin(monkeypatch, body)
+    install_root(ctx).mkdir(parents=True)
+    (install_root(ctx) / asset.name).write_bytes(b"not a directory")
+
+    exe = install_engine(ctx, key=KEY, client=Releases(body).client())
+
+    assert exe.read_bytes() == body
+
+
+def test_a_scan_that_loses_a_repair_race_uses_the_winners_install(ctx, monkeypatch):
+    body = engine_bytes()
+    asset = pin(monkeypatch, body)
+    final = install_root(ctx) / asset.name
+    final.mkdir(parents=True)
+    (final / "opengrep").write_bytes(b"broken")
+    real_remove = engine_module._remove
+
+    def remove_then_racer_installs(path: Path) -> None:
+        # Between this scan clearing the broken install and renaming its
+        # own into place, another scan puts a verified one there.
+        real_remove(path)
+        path.mkdir()
+        exe = path / "opengrep"
+        exe.write_bytes(body)
+        exe.chmod(0o755)
+        (path / MARKER).write_text(asset.sha256 + "\n")
+
+    monkeypatch.setattr(engine_module, "_remove", remove_then_racer_installs)
+
+    exe = install_engine(ctx, key=KEY, client=Releases(body).client())
+
+    assert exe == final / "opengrep"
+    assert exe.read_bytes() == body
+
+
+# -- Deadline -------------------------------------------------------------------
+
+
+def test_no_single_read_may_wait_past_the_download_deadline(tmp_path, monkeypatch):
+    body = engine_bytes()
+    pin(monkeypatch, body)
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, content=body)
+
+    config = ScanConfig(cache_dir=tmp_path / "c", engine_download_timeout_seconds=2)
+    with scan_context(config, log=logging.getLogger("test")) as ctx:
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        install_engine(ctx, key=KEY, client=client)
+
+    assert seen and all(0 < seen[0][phase] <= 2 for phase in ("connect", "read")), seen
+
+
+def test_a_stalled_download_is_a_timeout_reason(ctx, monkeypatch):
+    pin(monkeypatch, engine_bytes())
+
+    def stall(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("no bytes", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(stall))
+    with pytest.raises(EngineInstallError, match="timed out"):
+        install_engine(ctx, key=KEY, client=client)
+    assert _nothing_installed(ctx)
+
+
+# -- Cache hygiene ----------------------------------------------------------------
+
+
+def test_old_versions_and_abandoned_staging_are_swept(ctx, monkeypatch):
+    body = engine_bytes()
+    asset = pin(monkeypatch, body)
+    root = install_root(ctx)
+    root.mkdir(parents=True)
+    old_version = root.parent / "v0.0.1"
+    (old_version / asset.name).mkdir(parents=True)
+    abandoned = root / f".{asset.name}-dead"
+    abandoned.mkdir()
+    os.utime(abandoned, (0, 0))
+    in_flight = root / f".{asset.name}-live"
+    in_flight.mkdir()
+    unrelated = root.parent / "notes"
+    unrelated.mkdir()
+
+    install_engine(ctx, key=KEY, client=Releases(body).client())
+
+    assert not old_version.exists()
+    assert not abandoned.exists()
+    assert in_flight.exists(), "a recent staging dir may be another scan's"
+    assert unrelated.exists(), "only names the installer creates are swept"
+
+
+def test_library_mode_keeps_engine_install_on_by_design():
+    # Documented in ScanConfig.for_library: like enrich_dependencies, it is
+    # left on so an embedded scan still produces findings.
+    assert ScanConfig().for_library().code.install_engine is True
+    off = ScanConfig(code={"install_engine": False}).for_library()
+    assert off.code.install_engine is False
 
 
 # -- Windows ------------------------------------------------------------------

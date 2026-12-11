@@ -20,6 +20,9 @@
   itself (pinned, SHA-256-verified, into `cache_dir`/`work_dir`) when it is
   not on `PATH`; `False` is for installs that ship the binary themselves.
   It is ours, not an ATD key — ATD's served config never sets it.
+  `for_library()` leaves it on, like `enrich_dependencies` and for the same
+  reason (no engine → no findings); an embedded worker that must not make
+  that one GitHub download sets it off.
 - Dates are `datetime.date`, not f-string-built text. v1 emitted `2026-3-1`.
 - **A malformed value from ATD costs that setting, not the scan.** `_as_date`
   returns `None` on junk and the default applies. A served config is another

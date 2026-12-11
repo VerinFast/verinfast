@@ -39,8 +39,14 @@ ruleset change first (``scripts/sync_rules.py``), then a pin bump here.
 
 ``config.cache_dir`` when set, otherwise the scan's own ``work_dir`` — the
 same rule ``stats`` follows, and for the same reason: nothing here defaults
-to ``~`` (`L7`, `S15`). An install under ``work_dir`` is deleted with the
-scan, so a caller that scans more than once should set ``cache_dir``.
+to ``~`` (`L7`, `S15`). An install under a ``work_dir`` the scan created is
+deleted with the scan, so a caller that scans more than once should set
+``cache_dir``. A ``work_dir`` the caller supplied is the caller's: it is
+never removed, and an engine installed in it stays there with it.
+
+Old versions and the staging directories of installs that were killed
+halfway are swept from the cache before a new download starts, so a
+long-lived ``cache_dir`` does not grow with every upgrade.
 
 ``code.install_engine = False`` turns the download off, for air-gapped or
 locked-down installs that ship the binary themselves. A missing engine is
@@ -143,6 +149,15 @@ MARKER: Final = ".verified-sha256"
 
 _CHUNK: Final = 1 << 20
 
+#: A staging directory older than this belongs to an install that died; one
+#: younger may be a scan installing right now, and is left alone.
+STALE_STAGING_SECONDS: Final = 3600.0
+
+#: Upper bounds for one connect / one read. Each is further capped by what
+#: is left of ``engine_download_timeout_seconds``.
+_CONNECT_TIMEOUT: Final = 30.0
+_READ_TIMEOUT: Final = 60.0
+
 
 class EngineInstallError(Exception):
     """The engine could not be installed. The message says why, for a human."""
@@ -186,7 +201,9 @@ def asset_for(key: tuple[str, str]) -> EngineAsset:
 def install_root(ctx: ScanContext) -> Path:
     """Where installed engines live. See the module docstring."""
     base = ctx.config.cache_dir or ctx.work_dir
-    return Path(base) / "engines" / ENGINE / OPENGREP_VERSION
+    # Absolute, because the engine is launched with ``cwd`` set to the
+    # target: a relative path would be looked up inside the repository.
+    return Path(os.path.abspath(base)) / "engines" / ENGINE / OPENGREP_VERSION
 
 
 def _sha256_file(path: Path) -> str:
@@ -201,16 +218,26 @@ def cached_engine(root: Path, asset: EngineAsset) -> Path | None:
     """A previously verified install, or None.
 
     Re-hashed on every use — a fraction of a second — so a truncated or
-    swapped binary is never run.
+    swapped binary is never run. Anything wrong with the cache — an
+    unreadable or garbled marker, an unreadable binary, one that has lost
+    its execute bit — is a miss, so the caller downloads a fresh copy
+    instead of failing the scan.
     """
     home = root / asset.name
     exe = home / asset.executable
     marker = home / MARKER
-    if not exe.is_file() or not marker.is_file():
-        return None
-    if marker.read_text(encoding="ascii").strip() != asset.sha256:
-        return None
-    if _sha256_file(exe) != asset.sha256:
+    try:
+        if not exe.is_file() or not marker.is_file():
+            return None
+        if marker.read_text(encoding="ascii").strip() != asset.sha256:
+            return None
+        if os.name != "nt" and not os.access(exe, os.X_OK):
+            return None
+        if _sha256_file(exe) != asset.sha256:
+            return None
+    except (OSError, ValueError):
+        # ValueError covers UnicodeDecodeError from a marker that is not
+        # ASCII.
         return None
     return exe
 
@@ -218,17 +245,29 @@ def cached_engine(root: Path, asset: EngineAsset) -> Path | None:
 def _download(
     client: httpx.Client, url: str, dest: Path, asset: EngineAsset, deadline: float
 ) -> None:
-    """Stream *url* into *dest*, enforcing size, digest and deadline."""
+    """Stream *url* into *dest*, enforcing size, digest and deadline.
+
+    The deadline bounds the whole download, not just the gaps between
+    chunks: no single connect or read may wait past what is left of it,
+    and it is checked after every read from the network (unbuffered, so a
+    server that drips bytes cannot hide behind a large chunk size).
+    """
     digest = hashlib.sha256()
     received = 0
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise EngineInstallError(f"downloading {asset.name} timed out")
+    timeout = httpx.Timeout(
+        min(_READ_TIMEOUT, left), connect=min(_CONNECT_TIMEOUT, left)
+    )
     try:
-        with client.stream("GET", url) as response:
+        with client.stream("GET", url, timeout=timeout) as response:
             if response.status_code != 200:
                 raise EngineInstallError(
                     f"downloading {url} failed: HTTP {response.status_code}"
                 )
             with dest.open("wb") as fh:
-                for chunk in response.iter_bytes(_CHUNK):
+                for chunk in response.iter_bytes():
                     received += len(chunk)
                     if received > asset.size:
                         raise EngineInstallError(
@@ -239,6 +278,8 @@ def _download(
                         raise EngineInstallError(f"downloading {asset.name} timed out")
                     digest.update(chunk)
                     fh.write(chunk)
+    except httpx.TimeoutException as exc:
+        raise EngineInstallError(f"downloading {asset.name} timed out") from exc
     except httpx.HTTPError as exc:
         raise EngineInstallError(f"downloading {url} failed: {exc}") from exc
     if received != asset.size:
@@ -277,6 +318,38 @@ def _smoke_test(exe: Path, timeout: float) -> None:
 SmokeTest = Callable[[Path, float], None]
 
 
+def _sweep(root: Path, asset: EngineAsset) -> None:
+    """Remove other versions' installs and abandoned staging directories.
+
+    Best effort: a cache that cannot be tidied must not stop the install.
+    Only names this module creates are touched — ``v*`` version
+    directories beside *root*, and ``.<asset>-*`` staging directories
+    inside it that are older than :data:`STALE_STAGING_SECONDS`.
+    """
+    try:
+        for sibling in root.parent.iterdir():
+            if sibling.name != root.name and sibling.name.startswith("v"):
+                _remove(sibling)
+        cutoff = time.time() - STALE_STAGING_SECONDS
+        for entry in root.iterdir():
+            if entry.name.startswith(f".{asset.name}-"):
+                if entry.lstat().st_mtime < cutoff:
+                    _remove(entry)
+    except OSError:
+        pass
+
+
+def _remove(path: Path) -> None:
+    """Delete whatever is at *path* — directory, file or symlink."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _place(staged: Path, root: Path, asset: EngineAsset) -> Path:
     """Move a verified install into place, or use one a racing scan put there."""
     final = root / asset.name
@@ -287,8 +360,14 @@ def _place(staged: Path, root: Path, asset: EngineAsset) -> Path:
         # it), or a broken leftover that failed verification (clear it and
         # put this verified one in its place).
         if cached_engine(root, asset) is None:
-            shutil.rmtree(final, ignore_errors=True)
-            os.replace(staged, final)
+            _remove(final)
+            try:
+                os.replace(staged, final)
+            except OSError:
+                # A racing scan repaired it between our remove and our
+                # rename. Its install is as good as ours if it verifies,
+                # which the check below decides.
+                pass
     installed = cached_engine(root, asset)
     if installed is None:
         raise EngineInstallError(f"could not install {ENGINE} into {root}")
@@ -320,12 +399,14 @@ def install_engine(
 
     try:
         root.mkdir(parents=True, exist_ok=True)
+        _sweep(root, asset)
         staging = Path(tempfile.mkdtemp(prefix=f".{asset.name}-", dir=root))
     except OSError as exc:
         raise EngineInstallError(f"could not create {root}: {exc}") from exc
     owns_client = client is None
     http = client or httpx.Client(
-        follow_redirects=True, timeout=httpx.Timeout(60.0, connect=30.0)
+        follow_redirects=True,
+        timeout=httpx.Timeout(_READ_TIMEOUT, connect=_CONNECT_TIMEOUT),
     )
     try:
         staged = staging / "engine"

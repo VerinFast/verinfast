@@ -119,7 +119,12 @@ the dependency review): when `opengrep` is not on `PATH`, it downloads the
 checks the bytes against the SHA-256 pinned in `engine.py`, runs
 `--version` once, and caches it under `cache_dir` (or the scan's `work_dir`).
 Nothing unverified is ever made executable, and a cached copy is re-hashed
-before each use.
+before each use. A damaged cache (garbled marker, unreadable or
+non-executable binary, a stray file where the install belongs) is treated
+as missing and downloaded again, never a failed scan. Other versions and
+abandoned half-installs are swept from the cache before each download, and
+the whole download, including each connect and read, is bounded by
+`engine_download_timeout_seconds`.
 
 - An `opengrep` already on `PATH` always wins.
 - An explicitly named engine (`FindingsScanner(engine=...)`) is never
