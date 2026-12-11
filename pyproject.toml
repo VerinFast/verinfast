@@ -16,36 +16,40 @@ authors = [
 description = "This tool safely and securely analyzes applications for benchmarking."
 readme = "README.md"
 requires-python = ">=3.11,<=3.14"
+# Source-available, not open source: use it, copy it, modify it — but do not
+# offer it to others as a hosted or managed service. Full text in LICENSE.
+license = "Elastic-2.0"
+license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: Free for non-commercial use",
+    "License :: Other/Proprietary License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "azure-identity~=1.25.1",
-    "azure-mgmt-compute>=37.2,<38.4",
+    "azure-identity>=1.25.1,<1.28.0",
+    "azure-mgmt-compute>=37.2,<39.1",
     "azure-mgmt-monitor~=7.0.0",
-    "azure-mgmt-network~=30.2.0",
-    "azure-mgmt-resource~=25.0.0",
-    "azure-mgmt-storage~=24.0.0",
+    "azure-mgmt-network>=30.2,<33.3",
+    "azure-mgmt-resource>=25.0,<26.1",
+    "azure-mgmt-storage>=24.0,<25.4",
     "azure-monitor-query~=2.0.0",
     "azure-monitor-querymetrics~=1.0.0",
-    "boto3>=1.42,<1.44",
+    "boto3>=1.42,<1.45",
     "defusedxml~=0.7.1",
     "gemfileparser~=0.8.0",
     "google-cloud-compute>=1.14.0",
     "google-cloud-storage>=2.10.0",
     "google-cloud-monitoring>=2.15.0",
-    "httpx[http2]~=0.28.1",
+    "httpx[http2]>=0.28.1,<0.30.0",
     "Jinja2==3.1.6",
-    "johnnydep~=1.20.6",
+    "johnnydep>=1.20.6,<2.2.0",
     "modernmetric>=1.5.9",
     "pygments-tsx>=1.0.1",
     "psutil~=7.2.0",
     "pyyaml~=6.0.2",
     "tomli>=2.0.0; python_version < '3.11'",
-    "semgrep==1.136.0; python_version == '3.9'",
-    "semgrep==1.152.0; python_version != '3.9'",
+    "semgrep==1.187.0; python_version == '3.9'",
+    "semgrep==1.186.0; python_version != '3.9'",
     "windows-curses~=2.4.0; sys_platform == 'win32'",
 ]
 dynamic = ["version"]
