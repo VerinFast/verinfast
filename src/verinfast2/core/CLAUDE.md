@@ -37,3 +37,11 @@
   is one clear failure per artifact, naming the cause.
 - Every subprocess needs an explicit timeout; ATD runs this inside a
   request-serving worker (`L10`).
+- **`ctx.progress` takes two arguments, always.** `ProgressFn` is
+  `Callable[[str, float | None], None]`, so a caller's callback has two
+  required positionals. The default `_noop_progress` defaults its second one,
+  which means a one-argument call looks fine until a real caller supplies a
+  callback and gets `TypeError` — and the progress calls sit outside the
+  per-artifact `try`, and `scan()` guards nothing, so that loses the entire
+  scan rather than one artifact. Pass `None` for the fraction when there
+  isn't one. A test supplies a two-argument callback for exactly this.

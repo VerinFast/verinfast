@@ -33,4 +33,90 @@ so the shell-out buys nothing and costs an injection surface.
 
 ## Current state
 
-`base.py` defines the protocol. All three providers are stubs.
+| | `costs` | `instances` | `utilization` | `storage` | `user_activity` | `load_balancers` |
+| --- | --- | --- | --- | --- | --- | --- |
+| **aws** | skipped | skipped | skipped | skipped | **collected** | **collected** |
+| **azure** | skipped | skipped | skipped | skipped | skipped | skipped |
+| **gcp** | skipped | skipped | skipped | skipped | skipped | skipped |
+
+"Skipped" is a real `ArtifactResult` with `Outcome.SKIPPED` and a reason, not
+an exception and not an empty success. A scan of an Azure account today
+returns six results saying nobody has written these yet — which is a
+different answer from six saying the account has nothing, and `F18` is the
+requirement that they never look alike.
+
+The four ported artifacts say `not ported from v1 yet`; GCP costs says
+something else, because v1 collected no GCP costs at all and "not ported"
+would misdescribe why it is empty.
+
+## The region sweep
+
+Both AWS collectors are regional, so both sweep every region the installed
+botocore reports for the service — read from its bundled endpoint data, no
+call and no network, rather than the hardcoded list v1 carried, which silently
+stops covering any region added after it was written.
+
+A region that refuses is normal, not exceptional: opt-in regions return
+`AuthFailure` for accounts that have not enabled them. So a per-region error
+is recorded and the sweep continues, and the artifact is `FAILED` only if
+*every* region failed. One disabled region must not turn a good inventory into
+no inventory; equally, an inventory where every call raised is not an account
+with no load balancers.
+
+## Result helpers
+
+`base.py` exports `ok()`, `skipped()` and `failed()`. Providers build results
+through them so the three cannot drift into three spellings of "this didn't
+run", and so the `F18` distinction stays visible at this layer.
+
+## Known gaps
+
+- `target_count` is left unset for ALB/NLB. A real count means describing
+  every target group and then every group's health — two more calls per
+  balancer per region — and ATD's column is nullable with the widget reading
+  absent as unknown. Classic ELBs report it for free, from `Instances`.
+- Classic ELBs have no ARN, so their `id` is `classic/<region>/<name>`. Names
+  are only unique within a region, and the ATD upsert key is
+  `(report, provider, account, remote_id)` — unqualified, two same-named
+  balancers in two regions would collapse onto one row.
+
+## Unknown is not empty
+
+Three fields carry "nobody knows" as a distinct value from "there are none",
+because each one was conflated at least once and each conflation produced a
+confidently wrong answer rather than a missing one:
+
+- **`listeners`** — `[]` means the API answered and the balancer has no
+  listeners; `None` means `describe_listeners` could not be read. Returning
+  `[]` for both reported an HTTP-only balancer as having no listeners, which
+  is the exact question the field exists to answer.
+- **`success`** on a user-activity row — read from the *absence* of
+  `errorCode` in the embedded `CloudTrailEvent` JSON. An unparseable payload
+  yields an empty dict, which also has no `errorCode`, so a failed console
+  sign-in whose payload was truncated read as a successful one. It is `None`
+  when the payload did not parse.
+- **A region's answer** — one API refusing costs only its own rows. The v2 and
+  classic balancer APIs are collected independently; a region counts as
+  refusing only when *both* refuse.
+
+## Account attribution
+
+Nothing else in the AWS path reads `account.account`: rows are filed under
+whatever the config said, and credentials come from the `profile` named beside
+it. A profile that has been renamed, rotated onto another account or assumed
+into a different role therefore files one account's data under another
+account's id — and since ATD upserts cloud rows on
+`(report_id, provider, account, remote_id)`, the mix is permanent and silent.
+It is v1's `D4` mislabelling one layer down.
+
+So each sweep checks `sts:GetCallerIdentity` against the configured id and
+returns `FAILED` on a definite mismatch. **Cannot-verify is not a mismatch**:
+a session with no `sts` client (every injected test fake) and a policy that
+denies the call both leave the question open and must still collect.
+
+## Files
+
+Cloud artifacts are written through `Scanner._write_cloud`, which wraps the
+rows in `transport.payloads.cloud_envelope` so the file on disk is the upload
+payload. `ArtifactResult.data` stays the plain row list, because that is what
+a library caller wants.

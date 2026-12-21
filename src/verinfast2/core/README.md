@@ -83,3 +83,14 @@ there is no fourth state and no silent absence.
 `context.py` and `_scan_target` are implemented; `git`, `sizes` and `stats`
 are wired through `scanners.base.registry()`. `_scan_cloud` still raises
 `NotImplementedError` pending the provider registry.
+
+## Progress reporting
+
+`ScanContext.progress` is a `ProgressFn`, i.e.
+`Callable[[str, float | None], None]` — a message and an optional completion
+fraction. Call it with **both** arguments, passing `None` where there is no
+meaningful fraction. The default no-op defaults its second parameter, so a
+one-argument call is invisible until a caller actually supplies a callback;
+and because the progress calls sit outside the per-artifact `try` and `scan()`
+guards nothing, the resulting `TypeError` loses the whole scan rather than one
+artifact.
