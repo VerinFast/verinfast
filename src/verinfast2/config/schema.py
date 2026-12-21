@@ -56,6 +56,13 @@ class CodeConfig(BaseModel):
     #: (`S7`). Lockfile parsing covers most of what it bought.
     allow_package_manager_execution: bool = False
 
+    #: When the findings engine (Opengrep) is not on ``PATH``, download the
+    #: pinned, SHA-256-verified release into ``cache_dir`` (or the scan's
+    #: ``work_dir``) and use that. Off for air-gapped installs that ship the
+    #: binary themselves; a missing engine is then a FAILED findings result.
+    #: See :mod:`verinfast2.scanners.engine`.
+    install_engine: bool = True
+
 
 class PrivacyConfig(BaseModel):
     """What is allowed to leave the machine."""
@@ -156,6 +163,9 @@ class ScanConfig(BaseModel):
     #: ``timeout=None``, which lets a stalled registry hang a scan forever.
     registry_timeout_seconds: float = 10.0
 
+    #: Ceiling for the one-time download of the findings engine (~160 MB).
+    engine_download_timeout_seconds: float = 900.0
+
     def for_library(self) -> ScanConfig:
         """A copy with every interactive or ambient behaviour disabled.
 
@@ -169,6 +179,14 @@ class ScanConfig(BaseModel):
         dependency sets ``privacy.enrich_dependencies=False`` — see
         :class:`~verinfast2.dependencies.registry.RegistryClient` for exactly
         what leaves the machine.
+
+        Installing the findings engine (``code.install_engine``) is left on
+        for the same kind of reason: without it an embedded scan on a host
+        that has no Opengrep produces no findings at all. It downloads one
+        pinned, hash-verified release from GitHub, once per ``cache_dir``,
+        and only when the engine is not already on ``PATH``. A worker that
+        must make no outbound call for it ships the binary itself or sets
+        ``code.install_engine=False``.
 
         Turns file writing off unless an ``output_dir`` was named explicitly.
         Without that, "writes nothing to the home directory" would only hold

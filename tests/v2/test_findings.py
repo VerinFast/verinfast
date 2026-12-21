@@ -26,8 +26,11 @@ import pytest
 from verinfast2 import ScanConfig
 from verinfast2.core.context import scan_context
 from verinfast2.models import Artifact, Outcome, ScanTarget
+from verinfast2.scanners import findings as findings_module
+from verinfast2.scanners.engine import EngineInstallError
 from verinfast2.scanners.findings import PROVENANCE_KEY, RAN, FindingsScanner
 from verinfast2.scanners.ruleset import (
+    ENGINE,
     engine_command,
     engine_env,
     load_ruleset,
@@ -335,6 +338,95 @@ def test_disabled_findings_is_reported_by_the_orchestrator(tmp_path: Path, targe
 
     assert findings.outcome is Outcome.SKIPPED
     assert "disabled by configuration" in findings.error
+
+
+# -- Installing the engine when it is missing -------------------------------
+
+
+@pytest.fixture
+def no_engine_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(findings_module, "engine_available", lambda engine=ENGINE: None)
+
+
+def test_a_missing_default_engine_is_installed_and_used(
+    tmp_path: Path, target, ctx_for, no_engine_on_path
+):
+    installed = stub_engine(tmp_path)
+    calls = []
+
+    def installer(ctx):
+        calls.append(ctx)
+        return Path(installed)
+
+    result = FindingsScanner(installer=installer).run(ctx_for(), target)
+
+    assert result.outcome is Outcome.OK, result.error
+    assert len(calls) == 1
+    assert result.data["results"] == []
+
+
+def test_an_install_failure_is_a_failed_result_with_the_reason(
+    target, ctx_for, no_engine_on_path
+):
+    def installer(ctx):
+        raise EngineInstallError("opengrep_linux_x86 does not match its pinned SHA-256")
+
+    result = FindingsScanner(installer=installer).run(ctx_for(), target)
+
+    assert result.outcome is Outcome.FAILED
+    assert "pinned SHA-256" in result.error
+    assert "no findings were collected" in result.error
+
+
+def test_install_engine_off_never_downloads(target, ctx_for, no_engine_on_path):
+    def installer(ctx):  # pragma: no cover - the assertion is that it is not called
+        raise AssertionError("install_engine=False must not download anything")
+
+    config = ScanConfig(code={"install_engine": False})
+    result = FindingsScanner(installer=installer).run(ctx_for(config), target)
+
+    assert result.outcome is Outcome.FAILED
+    assert "install_engine is off" in result.error
+
+
+def test_an_explicitly_named_engine_is_never_swapped_for_a_download(target, ctx_for):
+    def installer(ctx):  # pragma: no cover - the assertion is that it is not called
+        raise AssertionError("an explicitly named engine must not be replaced")
+
+    result = FindingsScanner(
+        engine="verinfast-no-such-engine", installer=installer
+    ).run(ctx_for(), target)
+
+    assert result.outcome is Outcome.FAILED
+    assert "not installed" in result.error
+
+
+def test_explicitly_naming_the_default_engine_is_still_explicit(
+    target, ctx_for, no_engine_on_path
+):
+    def installer(ctx):  # pragma: no cover - the assertion is that it is not called
+        raise AssertionError("engine='opengrep' asked for that binary, not a download")
+
+    result = FindingsScanner(engine=ENGINE, installer=installer).run(ctx_for(), target)
+
+    assert result.outcome is Outcome.FAILED
+    assert "not installed" in result.error
+
+
+def test_an_engine_on_path_wins_over_installing(
+    tmp_path: Path, target, ctx_for, monkeypatch
+):
+    on_path = stub_engine(tmp_path)
+    monkeypatch.setattr(
+        findings_module, "engine_available", lambda engine=ENGINE: on_path
+    )
+
+    def installer(ctx):  # pragma: no cover - the assertion is that it is not called
+        raise AssertionError("an engine already on PATH must be used as-is")
+
+    result = FindingsScanner(installer=installer).run(ctx_for(), target)
+
+    assert result.outcome is Outcome.OK, result.error
 
 
 # -- With the real engine ---------------------------------------------------
