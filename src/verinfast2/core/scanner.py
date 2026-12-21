@@ -12,6 +12,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 from verinfast2.config.schema import ScanConfig
 from verinfast2.core.context import ProgressFn, ScanContext, scan_context
@@ -160,20 +161,41 @@ class Scanner:
 
         return results
 
-    def _write(self, ctx: ScanContext, result: ArtifactResult) -> None:
+    def _write(
+        self,
+        ctx: ScanContext,
+        result: ArtifactResult,
+        *,
+        payload: Any = None,
+        filename_target: str | None = None,
+    ) -> None:
         """Write one artifact to ``output_dir``, when the caller asked for it.
 
         Silently does nothing when there is no output directory — which is
         the default in library mode, and the reason an embedded scan writes
         nothing anywhere (`L7`, `S15`).
+
+        Args:
+            payload: what to serialise instead of ``result.data``. Cloud
+                artifacts pass ATD's envelope here; repository artifacts
+                upload their data as-is and pass nothing.
+            filename_target: the name to build the *filename* from, when it
+                differs from ``result.target``. Cloud artifacts qualify it
+                with the provider: ``result.target`` is the bare account id,
+                which ATD needs on the wire, but two providers given the same
+                account id would otherwise write the same file and one would
+                silently overwrite the other.
         """
         if result.outcome is not Outcome.OK or result.data is None:
             return
-        path = ctx.artifact_path(result.target, result.artifact.value)
+        path = ctx.artifact_path(
+            filename_target or result.target, result.artifact.value
+        )
         if path is None:
             return
+        body = result.data if payload is None else payload
         try:
-            path.write_text(json.dumps(result.data, indent=2), encoding="utf-8")
+            path.write_text(json.dumps(body, indent=2), encoding="utf-8")
         except OSError as exc:
             ctx.log.warning("could not write %s: %s", path, exc)
             return
@@ -226,7 +248,15 @@ class Scanner:
 
         results: list[ArtifactResult] = []
         for artifact in CLOUD_ARTIFACTS:
-            ctx.progress(f"{account.provider} {artifact.value} {account.account}")
+            # Both arguments, always. `ProgressFn` is
+            # `Callable[[str, float | None], None]`, so a caller's callback
+            # takes two required positionals; the one-argument call only
+            # looked fine because the default `_noop_progress` defaults its
+            # second parameter, and no test supplied a callback. A real one
+            # raised TypeError here -- outside the try below, and outside any
+            # guard in `scan()` -- losing the whole scan, repo artifacts
+            # included.
+            ctx.progress(f"{account.provider} {artifact.value} {account.account}", None)
             started = time.monotonic()
             try:
                 result = getattr(provider, artifact.value)(ctx, account)
@@ -245,8 +275,38 @@ class Scanner:
                 )
             if result.duration_seconds is None:
                 result.duration_seconds = time.monotonic() - started
+            self._write_cloud(ctx, result, account)
             results.append(result)
         return results
+
+    def _write_cloud(
+        self, ctx: ScanContext, result: ArtifactResult, account: CloudAccount
+    ) -> None:
+        """Write one cloud artifact, wrapped in the envelope ATD expects.
+
+        Cloud artifacts were collected and then never written: `_write` is
+        called once, from `_scan_target`, so a cloud scan with an
+        ``output_dir`` produced files for every repository artifact and none
+        for any cloud one -- silently, with `result.path` left None.
+
+        The file carries ATD's envelope rather than the bare row list, which
+        keeps the invariant that the file on disk *is* the upload payload.
+        `result.data` stays the plain rows, because that is what a library
+        caller wants and the envelope's two fields are both already on the
+        result (`target`) and in hand (`account.provider`).
+        """
+        if result.outcome is not Outcome.OK or result.data is None:
+            return
+        # Imported here: `payloads` is import-light on purpose (no httpx), but
+        # the orchestrator should not pull the transport layer in either.
+        from verinfast2.transport.payloads import cloud_envelope
+
+        self._write(
+            ctx,
+            result,
+            payload=cloud_envelope(account.provider, account.account, result.data),
+            filename_target=f"{account.provider}-{account.account}",
+        )
 
 
 def skipped(artifact, target: str, why: str) -> ArtifactResult:

@@ -88,7 +88,17 @@ class AwsProvider:
         # find_spec, not import: this answers "is the SDK installed" without
         # paying to import it, and without leaving boto3 in sys.modules for a
         # scan that then turns out to be GCP-only.
-        return importlib.util.find_spec("boto3") is not None
+        #
+        # Guarded like the other two providers': `available()` answers, never
+        # raises. `boto3` is top-level so the missing-parent case cannot bite
+        # here, but `find_spec` still raises ValueError for a module sitting
+        # in `sys.modules` with `__spec__` set to None -- a stubbed or
+        # half-initialised boto3. The orchestrator calls this outside any
+        # try, so a raise would lose all six artifacts.
+        try:
+            return importlib.util.find_spec("boto3") is not None
+        except (ImportError, ValueError):
+            return False
 
     # -- Ported from v1 (not in this change) -----------------------------
 
@@ -112,14 +122,19 @@ class AwsProvider:
         ``LookupEvents`` returns management events only, which is what ATD's
         widget is for: who signed in, from where, with MFA or without.
         """
+        # One call, unpacked. Calling `_window` twice took `start` from one
+        # `now()` and `end` from the next, so the span was 90 days plus a
+        # delta rather than the deterministic window the function exists to
+        # produce (`D42`).
+        start, end = _window(account)
         return self._sweep(
             ctx,
             account,
             Artifact.USER_ACTIVITY,
             service="cloudtrail",
             collect=_events_in_region,
-            start=_window(account)[0],
-            end=_window(account)[1],
+            start=start,
+            end=end,
         )
 
     def load_balancers(self, ctx: ScanContext, account: CloudAccount) -> ArtifactResult:
@@ -161,12 +176,16 @@ class AwsProvider:
         except Exception as exc:  # credentials, bad profile name, no SDK
             return failed(artifact, account, f"{type(exc).__name__}: {exc}")
 
+        mismatch = _account_mismatch(session, account)
+        if mismatch:
+            return failed(artifact, account, mismatch)
+
         rows: list[dict[str, Any]] = []
         errors: list[str] = []
         answered = 0
         for region in _regions(session, service):
             try:
-                rows.extend(collect(session, region, **kwargs))
+                rows.extend(collect(session, region, ctx=ctx, **kwargs))
             except Exception as exc:
                 # Normal for opt-in regions; never fatal on its own.
                 errors.append(f"{region}: {type(exc).__name__}: {exc}")
@@ -198,6 +217,40 @@ def _default_session(account: CloudAccount) -> Any:
     if account.profile:
         return boto3.session.Session(profile_name=account.profile)
     return boto3.session.Session()
+
+
+def _account_mismatch(session: Any, account: CloudAccount) -> str | None:
+    """Why *session*'s credentials do not belong to *account*, or ``None``.
+
+    Nothing else in this file reads ``account.account``: the rows are filed
+    under whatever the config said, and the credentials come from a profile
+    named beside it. A profile that has been renamed, rotated onto another
+    account, or assumed into a different role therefore uploads one account's
+    sign-in history under another account's id -- and ATD upserts cloud rows
+    on ``(report_id, provider, account, remote_id)``, so the mix is permanent
+    and silent. It is the same class of defect as v1 labelling Azure and GCP
+    uploads as AWS (`D4`), one layer down.
+
+    **Cannot-verify is not a mismatch.** A session with no ``sts`` client, or
+    an STS call that fails, leaves the question open: callers that inject a
+    fake session, and policies that deny ``sts:GetCallerIdentity``, both land
+    here and must still be able to collect. Only a definite, differing answer
+    stops the sweep.
+    """
+    try:
+        identity = session.client("sts").get_caller_identity()
+    except Exception:
+        return None
+    actual = str((identity or {}).get("Account") or "").strip()
+    expected = str(account.account or "").strip()
+    if not actual or not expected or actual == expected:
+        return None
+    return (
+        f"credentials belong to AWS account {actual}, but this account is "
+        f"configured as {expected}"
+        + (f" (profile {account.profile!r})" if account.profile else "")
+        + " -- collecting would file one account's data under the other"
+    )
 
 
 def _regions(session: Any, service: str) -> list[str]:
@@ -256,7 +309,7 @@ def _paginate(client: Any, operation: str, key: str, **kwargs: Any) -> Iterator[
 
 
 def _events_in_region(
-    session: Any, region: str, *, start: datetime, end: datetime
+    session: Any, region: str, *, start: datetime, end: datetime, ctx: Any = None
 ) -> list[dict[str, Any]]:
     """CloudTrail management events for one region, as ATD rows."""
     client = session.client("cloudtrail", region_name=region)
@@ -278,11 +331,25 @@ def _event_row(event: dict, region: str) -> dict[str, Any]:
     The interesting fields are not on the envelope: ``CloudTrailEvent`` is a
     *JSON string* carrying the identity, source IP, user agent and MFA flag.
     A malformed one costs that event's detail, never the sweep.
+
+    Whether it parsed is tracked, not just what came out of it. ``success``
+    is read from the *absence* of ``errorCode``, and an empty dict has no
+    ``errorCode`` either -- so without this flag an event whose payload could
+    not be read was reported as a successful one, which for a failed console
+    sign-in is precisely backwards (`F18`).
     """
-    try:
-        detail = json.loads(event.get("CloudTrailEvent") or "{}")
-    except (TypeError, ValueError):
-        detail = {}
+    raw = event.get("CloudTrailEvent")
+    if raw is None:
+        detail, parsed = {}, False
+    else:
+        try:
+            detail, parsed = json.loads(raw), True
+        except (TypeError, ValueError):
+            detail, parsed = {}, False
+    if not isinstance(detail, dict):
+        # Valid JSON, but not an object -- a bare string or list parses fine
+        # and then has no `.get`.
+        detail, parsed = {}, False
     identity = detail.get("userIdentity") or {}
     session_ctx = (identity.get("sessionContext") or {}).get("attributes") or {}
     mfa = session_ctx.get("mfaAuthenticated")
@@ -300,9 +367,10 @@ def _event_row(event: dict, region: str) -> dict[str, Any]:
         "source_ip": detail.get("sourceIPAddress"),
         "user_agent": detail.get("userAgent"),
         "region": detail.get("awsRegion") or region,
-        # An event with no errorCode succeeded. Absence is the signal here,
-        # so `None` would be wrong -- it would read as "unknown".
-        "success": "errorCode" not in detail,
+        # An event with no errorCode succeeded. Absence is the signal, so
+        # `None` would be wrong for an event that parsed -- it would read as
+        # "unknown". For one that did NOT parse, unknown is the truth.
+        "success": ("errorCode" not in detail) if parsed else None,
         "mfa_used": _as_bool(mfa),
         "details": {
             k: detail[k]
@@ -313,24 +381,53 @@ def _event_row(event: dict, region: str) -> dict[str, Any]:
     }
 
 
-def _balancers_in_region(session: Any, region: str) -> list[dict[str, Any]]:
-    """Every load balancer in one region -- v2 API first, then classic."""
-    rows = [
-        _balancer_row(lb, region, session)
-        for lb in _paginate(
-            session.client("elbv2", region_name=region),
-            "describe_load_balancers",
-            "LoadBalancers",
+def _balancers_in_region(
+    session: Any, region: str, *, ctx: Any = None
+) -> list[dict[str, Any]]:
+    """Every load balancer in one region -- the v2 API and the classic one.
+
+    **The two APIs are collected independently.** Building both lists in one
+    expression meant a classic-ELB failure -- throttling, or a policy scoped
+    to ``elbv2`` only -- discarded the ALB/NLB rows already read for that
+    region, and with a single region configured turned a good v2 inventory
+    into a FAILED artifact. One API refusing now costs only its own half.
+
+    Raises:
+        RuntimeError: both APIs refused. The region genuinely did not answer,
+            so it is counted as refusing by the sweep -- which is the one
+            case that should subtract from ``answered``.
+    """
+    rows: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    try:
+        rows.extend(
+            _balancer_row(lb, region, session)
+            for lb in _paginate(
+                session.client("elbv2", region_name=region),
+                "describe_load_balancers",
+                "LoadBalancers",
+            )
         )
-    ]
-    rows.extend(
-        _classic_row(lb, region)
-        for lb in _paginate(
-            session.client("elb", region_name=region),
-            "describe_load_balancers",
-            "LoadBalancerDescriptions",
+    except Exception as exc:
+        failures.append(f"elbv2: {type(exc).__name__}: {exc}")
+
+    try:
+        rows.extend(
+            _classic_row(lb, region)
+            for lb in _paginate(
+                session.client("elb", region_name=region),
+                "describe_load_balancers",
+                "LoadBalancerDescriptions",
+            )
         )
-    )
+    except Exception as exc:
+        failures.append(f"elb: {type(exc).__name__}: {exc}")
+
+    if len(failures) == 2:
+        raise RuntimeError("; ".join(failures))
+    if failures and ctx is not None:
+        ctx.log.warning("aws load_balancers: %s partial: %s", region, failures[0])
     return rows
 
 
@@ -362,15 +459,23 @@ def _balancer_row(lb: dict, region: str, session: Any) -> dict[str, Any]:
     }
 
 
-def _listeners(session: Any, region: str, arn: str | None) -> list[dict[str, Any]]:
-    """Listener ports and protocols for one balancer.
+def _listeners(
+    session: Any, region: str, arn: str | None
+) -> list[dict[str, Any]] | None:
+    """Listener ports and protocols for one balancer, or ``None`` if unknown.
 
     One extra call per balancer, unlike the target-health walk above: the
     listener set is what tells you a balancer is serving plain HTTP, which is
     the question the widget exists to answer.
+
+    **``None`` and ``[]`` are different answers**, and conflating them broke
+    exactly the question this field exists for: a throttled
+    ``describe_listeners`` used to return ``[]``, so an HTTP-only balancer
+    was reported as having no listeners at all. ``[]`` now means the API
+    answered and there are none; ``None`` means nobody knows (`F18`).
     """
     if not arn:
-        return []
+        return None
     client = session.client("elbv2", region_name=region)
     try:
         listeners = _paginate(
@@ -385,8 +490,9 @@ def _listeners(session: Any, region: str, arn: str | None) -> list[dict[str, Any
             for item in listeners
         ]
     except Exception:
-        # A balancer whose listeners we cannot read is still worth reporting.
-        return []
+        # A balancer whose listeners we cannot read is still worth reporting
+        # -- but not as one with no listeners.
+        return None
 
 
 def _classic_row(lb: dict, region: str) -> dict[str, Any]:

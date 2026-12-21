@@ -41,3 +41,25 @@
   takes a `session_factory` for exactly this. Note the suite is run both with
   and without the SDKs installed — CI installs `.[dev]` and has boto3, a lean
   dev venv does not — so never let a test's outcome depend on which.
+- **Unknown is not empty, in three places.** `listeners` is `None` when
+  `describe_listeners` could not be read and `[]` only when it answered with
+  none — returning `[]` for both reported an HTTP-only balancer as having no
+  listeners, the one question the field exists for. `success` on a
+  user-activity row is `None` when the embedded `CloudTrailEvent` JSON did not
+  parse, because it is read from the *absence* of `errorCode` and an empty
+  dict has no `errorCode` either. And a region counts as refusing only when
+  **both** balancer APIs refuse: building the v2 and classic lists in one
+  expression meant a throttled classic call discarded the ALB rows already
+  read (`F18`).
+- **Check the credentials belong to the configured account.** Nothing else in
+  the AWS path reads `account.account`, so a profile rotated onto another
+  account files its data under the configured id, permanently, via ATD's
+  `(report, provider, account, remote_id)` upsert — `D4` one layer down. A
+  definite mismatch is `FAILED`; **cannot-verify is not a mismatch**, since
+  every injected test session and any policy denying `sts:GetCallerIdentity`
+  lands there and must still collect.
+- **Cloud artifacts are written too, and wrapped.** `_write` is called from
+  `_scan_target`, so `_scan_cloud` needs its own call or a cloud scan with an
+  `output_dir` writes nothing at all. It goes through `_write_cloud`, which
+  applies `cloud_envelope` so the file on disk is the upload payload while
+  `result.data` stays the plain rows.

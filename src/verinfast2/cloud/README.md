@@ -79,3 +79,44 @@ run", and so the `F18` distinction stays visible at this layer.
   are only unique within a region, and the ATD upsert key is
   `(report, provider, account, remote_id)` — unqualified, two same-named
   balancers in two regions would collapse onto one row.
+
+## Unknown is not empty
+
+Three fields carry "nobody knows" as a distinct value from "there are none",
+because each one was conflated at least once and each conflation produced a
+confidently wrong answer rather than a missing one:
+
+- **`listeners`** — `[]` means the API answered and the balancer has no
+  listeners; `None` means `describe_listeners` could not be read. Returning
+  `[]` for both reported an HTTP-only balancer as having no listeners, which
+  is the exact question the field exists to answer.
+- **`success`** on a user-activity row — read from the *absence* of
+  `errorCode` in the embedded `CloudTrailEvent` JSON. An unparseable payload
+  yields an empty dict, which also has no `errorCode`, so a failed console
+  sign-in whose payload was truncated read as a successful one. It is `None`
+  when the payload did not parse.
+- **A region's answer** — one API refusing costs only its own rows. The v2 and
+  classic balancer APIs are collected independently; a region counts as
+  refusing only when *both* refuse.
+
+## Account attribution
+
+Nothing else in the AWS path reads `account.account`: rows are filed under
+whatever the config said, and credentials come from the `profile` named beside
+it. A profile that has been renamed, rotated onto another account or assumed
+into a different role therefore files one account's data under another
+account's id — and since ATD upserts cloud rows on
+`(report_id, provider, account, remote_id)`, the mix is permanent and silent.
+It is v1's `D4` mislabelling one layer down.
+
+So each sweep checks `sts:GetCallerIdentity` against the configured id and
+returns `FAILED` on a definite mismatch. **Cannot-verify is not a mismatch**:
+a session with no `sts` client (every injected test fake) and a policy that
+denies the call both leave the question open and must still collect.
+
+## Files
+
+Cloud artifacts are written through `Scanner._write_cloud`, which wraps the
+rows in `transport.payloads.cloud_envelope` so the file on disk is the upload
+payload. `ArtifactResult.data` stays the plain row list, because that is what
+a library caller wants.

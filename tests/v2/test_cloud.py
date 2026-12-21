@@ -500,3 +500,239 @@ def test_gcp_costs_does_not_claim_v1_had_them():
 
     assert "not ported" not in result.error
     assert "no GCP costs" in result.error
+
+
+# -- Regressions ---------------------------------------------------------------
+# Each of these covers a defect that shipped in this change's first round and
+# that the suite above could not have caught.
+
+
+def test_a_progress_callback_with_the_published_signature_survives(monkeypatch):
+    """`ProgressFn` is `Callable[[str, float | None], None]`.
+
+    `_scan_cloud` called it with one argument. The default `_noop_progress`
+    defaults its second parameter and no test passed a callback, so the suite
+    was green while any real caller's callback raised `TypeError` -- outside
+    the per-artifact try, and outside any guard in `scan()`, so the whole
+    scan was lost rather than one artifact.
+    """
+    use_provider(monkeypatch, StubProvider())
+    seen: list[tuple] = []
+
+    def on_progress(message: str, fraction):  # exactly the published type
+        seen.append((message, fraction))
+
+    config = ScanConfig(write_files=False, cloud=[ACCOUNT])
+    result = Scanner(config, progress=on_progress).scan()
+
+    assert len(result.artifacts) == len(CLOUD_ARTIFACTS)
+    assert len(seen) == len(CLOUD_ARTIFACTS)
+    assert all(isinstance(message, str) for message, _ in seen)
+
+
+def test_cloud_artifacts_are_written_in_atds_envelope(tmp_path, monkeypatch):
+    """Cloud results were collected and then never written.
+
+    `_write` is called from `_scan_target` only, so a cloud scan with an
+    `output_dir` produced a file for every repository artifact and none for
+    any cloud one. The file also has to carry ATD's envelope: the upsert key
+    is `(report_id, provider, account, remote_id)`, and `metadata.provider`
+    and `metadata.account` are two of those four.
+    """
+    use_provider(monkeypatch, StubProvider())
+    config = ScanConfig(write_files=True, output_dir=tmp_path, cloud=[ACCOUNT])
+
+    result = Scanner(config).scan()
+
+    written = [r for r in result.artifacts if r.path is not None]
+    assert len(written) == len(CLOUD_ARTIFACTS)
+    body = json.loads(written[0].path.read_text(encoding="utf-8"))
+    assert body["metadata"] == {"provider": "aws", "account": "123456789012"}
+    assert body["data"] == []
+    # The rows stay plain on the result; only the file is wrapped.
+    assert written[0].data == []
+
+
+def test_a_classic_api_failure_does_not_discard_the_v2_rows(ctx):
+    """One API refusing must cost only its own half of the region.
+
+    Both lists were built in one expression, so a throttled classic call
+    threw away the ALB rows already read -- and with one region configured,
+    turned a good v2 inventory into a FAILED artifact.
+    """
+
+    def refusing_elb(region):
+        def boom(**kwargs):
+            raise RuntimeError("Throttling")
+
+        client = FakeClient(describe_load_balancers=boom)
+        return client
+
+    provider = aws_with({"elbv2": elbv2_client, "elb": refusing_elb})
+
+    result = provider.load_balancers(ctx, ACCOUNT)
+
+    assert result.outcome is Outcome.OK
+    assert [row["lb_type"] for row in result.data] == ["application"]
+
+
+def test_both_balancer_apis_failing_is_a_refusing_region(ctx):
+    def boom(**kwargs):
+        raise RuntimeError("AuthFailure")
+
+    provider = aws_with(
+        {
+            "elbv2": lambda r: FakeClient(describe_load_balancers=boom),
+            "elb": lambda r: FakeClient(describe_load_balancers=boom),
+        }
+    )
+
+    result = provider.load_balancers(ctx, ACCOUNT)
+
+    # The region genuinely did not answer, and it was the only one.
+    assert result.outcome is Outcome.FAILED
+    assert "AuthFailure" in result.error
+
+
+def test_unreadable_listeners_are_unknown_not_an_empty_list(ctx):
+    """`[]` means the API answered and there are none; `None` means nobody
+    knows. Conflating them reported an HTTP-only balancer as having no
+    listeners at all -- the exact question the field exists for (`F18`)."""
+
+    def elbv2_with_broken_listeners(region):
+        def boom(**kwargs):
+            raise RuntimeError("Throttling")
+
+        base = elbv2_client(region)
+        base._operations["describe_listeners"] = boom
+        return base
+
+    provider = aws_with({"elbv2": elbv2_with_broken_listeners, "elb": elb_client})
+
+    result = provider.load_balancers(ctx, ACCOUNT)
+
+    assert result.outcome is Outcome.OK
+    assert result.data[0]["listeners"] is None
+
+
+def test_genuinely_empty_listeners_stay_an_empty_list(ctx):
+    def elbv2_no_listeners(region):
+        base = elbv2_client(region)
+        base._operations["describe_listeners"] = {"Listeners": []}
+        return base
+
+    provider = aws_with({"elbv2": elbv2_no_listeners, "elb": elb_client})
+
+    result = provider.load_balancers(ctx, ACCOUNT)
+
+    assert result.data[0]["listeners"] == []
+
+
+@pytest.mark.parametrize("payload", ["{not json", None, '"a bare string"', "[1,2]"])
+def test_an_unreadable_event_leaves_success_unknown(ctx, payload):
+    """`success` is read from the *absence* of `errorCode`, and an empty dict
+    has no `errorCode` either -- so an event whose payload could not be read
+    was reported as a successful one. For a failed console sign-in that is
+    precisely backwards."""
+    event = trail_event(CloudTrailEvent=payload)
+    provider = aws_with({"cloudtrail": FakeClient(lookup_events={"Events": [event]})})
+
+    result = provider.user_activity(ctx, ACCOUNT)
+
+    assert result.outcome is Outcome.OK
+    assert result.data[0]["success"] is None
+
+
+def test_a_readable_event_still_reports_success_as_a_bool(ctx):
+    provider = aws_with(
+        {"cloudtrail": FakeClient(lookup_events={"Events": [trail_event()]})}
+    )
+
+    result = provider.user_activity(ctx, ACCOUNT)
+
+    assert result.data[0]["success"] is True
+
+
+# -- Account attribution -------------------------------------------------------
+
+
+def sts_for(account_id):
+    return FakeClient(get_caller_identity={"Account": account_id})
+
+
+def test_credentials_for_another_account_fail_rather_than_misfile(ctx):
+    """Nothing else in the AWS path reads `account.account`: rows are filed
+    under whatever the config said. A profile rotated onto another account
+    therefore uploaded one account's sign-in history under another's id, and
+    ATD upserts on that id, so the mix is permanent and silent (`D4`)."""
+    provider = aws_with(
+        {
+            "sts": sts_for("999999999999"),
+            "cloudtrail": FakeClient(lookup_events={"Events": [trail_event()]}),
+        }
+    )
+
+    result = provider.user_activity(ctx, ACCOUNT)
+
+    assert result.outcome is Outcome.FAILED
+    assert "999999999999" in result.error
+    assert "123456789012" in result.error
+    assert result.data is None
+
+
+def test_matching_credentials_collect_normally(ctx):
+    provider = aws_with(
+        {
+            "sts": sts_for("123456789012"),
+            "cloudtrail": FakeClient(lookup_events={"Events": [trail_event()]}),
+        }
+    )
+
+    result = provider.user_activity(ctx, ACCOUNT)
+
+    assert result.outcome is Outcome.OK
+    assert len(result.data) == 1
+
+
+def test_an_unverifiable_account_still_collects(ctx):
+    """Cannot-verify is not a mismatch. A policy that denies
+    `sts:GetCallerIdentity`, and an injected session with no `sts` client at
+    all, both leave the question open and must still collect."""
+    provider = aws_with(
+        {"cloudtrail": FakeClient(lookup_events={"Events": [trail_event()]})}
+    )
+
+    result = provider.user_activity(ctx, ACCOUNT)
+
+    assert result.outcome is Outcome.OK
+    assert len(result.data) == 1
+
+
+def test_two_providers_sharing_an_account_id_do_not_overwrite_each_other(
+    tmp_path, monkeypatch
+):
+    """The filename is qualified by provider; the wire value is not.
+
+    `result.target` is the bare account id because that is what ATD's upsert
+    key needs, but the file is `<provider>-<account>.<artifact>.json` — two
+    providers handed the same id would otherwise write one path and one of
+    them would silently win.
+    """
+    use_provider(monkeypatch, StubProvider())
+    shared = "123456789012"
+    config = ScanConfig(
+        write_files=True,
+        output_dir=tmp_path,
+        cloud=[
+            CloudAccount(provider="aws", account=shared),
+            CloudAccount(provider="gcp", account=shared),
+        ],
+    )
+
+    result = Scanner(config).scan()
+
+    written = {r.path for r in result.artifacts if r.path is not None}
+    assert len(written) == 2 * len(CLOUD_ARTIFACTS)
+    assert all(r.target == shared for r in result.artifacts)
+    names = sorted(p.name for p in written)
+    assert names[0].startswith("aws-") or names[0].startswith("gcp-")
