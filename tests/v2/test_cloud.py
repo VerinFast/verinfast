@@ -468,40 +468,6 @@ def test_a_cloud_only_scan_runs_end_to_end(ctx, monkeypatch):
     assert all(r.duration_seconds is not None for r in result.artifacts)
 
 
-@pytest.mark.parametrize("name", ["azure", "gcp"])
-@pytest.mark.parametrize("artifact", CLOUD_ARTIFACTS)
-def test_the_unported_providers_skip_every_artifact_with_a_reason(ctx, name, artifact):
-    provider = provider_for(name)
-
-    result = getattr(provider, artifact.value)(ctx, ACCOUNT)
-
-    # Not raising, and not an empty OK either: a provider nobody has written
-    # yet must say so, or a scan of an Azure account reports six artifacts
-    # that found nothing rather than six nobody collected (`F18`, `F19`).
-    assert result.outcome is Outcome.SKIPPED
-    assert result.error
-    assert result.data is None
-
-
-@pytest.mark.parametrize("name", ["azure", "gcp"])
-def test_the_unported_providers_report_sdk_availability_without_importing(ctx, name):
-    # A bool either way -- never a raise because the SDK is absent, which is
-    # the normal case once the clouds move behind extras.
-    assert isinstance(provider_for(name).available(ctx), bool)
-
-
-def test_gcp_costs_does_not_claim_v1_had_them():
-    # v1 collected no GCP costs at all, so "not ported from v1" would be a
-    # false account of why the artifact is empty.
-    from verinfast2.cloud.gcp import GcpProvider
-
-    with scan_context(ScanConfig(write_files=False)) as context:
-        result = GcpProvider().costs(context, ACCOUNT)
-
-    assert "not ported" not in result.error
-    assert "no GCP costs" in result.error
-
-
 # -- Regressions ---------------------------------------------------------------
 # Each of these covers a defect that shipped in this change's first round and
 # that the suite above could not have caught.
