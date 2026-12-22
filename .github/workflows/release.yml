@@ -3,9 +3,14 @@ on:
   push:
     branches:
       - main
+  # No branch filter: a pull request gets CI whatever it targets.
+  #
+  # This was `branches: [main]`, which meant a stacked PR -- one whose base is
+  # another feature branch rather than `main` -- ran no tests and no lint at
+  # all. The checks list came back empty, which reads like "nothing to run"
+  # rather than "nothing ran", and that is the distinction this project calls
+  # `F18`. PR #861 sat in exactly that state.
   pull_request:
-    branches:
-      - main
   release:
     types: [created]
   workflow_dispatch:
