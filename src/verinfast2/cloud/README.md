@@ -120,3 +120,39 @@ Cloud artifacts are written through `Scanner._write_cloud`, which wraps the
 rows in `transport.payloads.cloud_envelope` so the file on disk is the upload
 payload. `ArtifactResult.data` stays the plain row list, because that is what
 a library caller wants.
+
+## Azure
+
+Six artifacts, all collected. `azure_clients.py` builds the SDK clients behind
+one injectable seam and carries two pieces worth knowing about:
+
+- **`RegionalMetrics`** — `azure-monitor-query` 2.0.0 removed
+  `MetricsQueryClient`; metrics now ship as `azure-monitor-querymetrics`, whose
+  client is bound to a *regional* data-plane host. One client can no longer
+  serve a subscription, so one is kept per region and callers keep the
+  one-resource-at-a-time shape.
+- **`CostQuery`** — Cost Management over its REST API, with a token from the
+  same credential as everything else. There is no `azure-mgmt-costmanagement`
+  in this project's dependencies and the `az` CLI is not used.
+
+`user_activity` is the **Activity Log**: control-plane operations, who created
+or deleted what. Entra ID sign-in logs are a different store and need
+Microsoft Graph, so they are not collected and each row says so.
+
+## GCP
+
+Five artifacts collected; costs deliberately not. Instances come from
+`aggregated_list`, so every zone the API reports is covered in one walk.
+`user_activity` reads the admin-activity audit log and needs
+**`google-cloud-logging`**, an optional install: absent it, the artifact skips
+naming the package. Costs stay uncollected because billing arrives through a
+customer-configured BigQuery export rather than a project API — v1 collected
+none either, and the skip says that rather than "not ported".
+
+## The instances/utilization pair
+
+Both providers collect VMs once, memoised per subscription or project, and
+`utilization` measures what that walk found. So `models.CLOUD_ARTIFACTS` must
+keep `instances` ahead of `utilization`; a test pins it. Asking for
+utilization alone returns a SKIPPED result saying instances were not
+collected, which is a reason rather than an empty series.

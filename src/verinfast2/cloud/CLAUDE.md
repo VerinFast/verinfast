@@ -24,9 +24,10 @@
   import one at module scope in shared code.
 - **Build results with `base.ok()` / `skipped()` / `failed()`**, not by hand.
   Three providers spelling "this didn't run" three ways is how `F18` erodes.
-- **A skip carries a reason, always.** `not ported from v1 yet` for the four
-  ported artifacts; something truthful for anything else. GCP costs must not
-  say "not ported" — v1 never collected them.
+- **A skip carries a reason, always, and the reason must be true.** GCP
+  costs must not say "not ported" — v1 never collected them; billing needs a
+  customer-configured BigQuery export. A missing SDK is a skip naming the
+  package, not a FAILED: nothing was tried, so nothing failed.
 - **Regional sweeps tolerate a refusing region and fail only when all of them
   refuse.** Opt-in regions return `AuthFailure` routinely. One region must not
   cost the inventory; every region failing must not read as an empty one.
@@ -63,3 +64,40 @@
   `output_dir` writes nothing at all. It goes through `_write_cloud`, which
   applies `cloud_envelope` so the file on disk is the upload payload while
   `result.data` stays the plain rows.
+- **Never port v1's Azure cost path.** It set
+  `ssl.SSLContext.verify_mode` to `CERT_OPTIONAL` **as a property on the
+  class**, disabling certificate verification for every TLS connection in the
+  process — the result uploads included — then shelled out to
+  `az account set --subscription <id>` with `shell=True` and read its bearer
+  token from stdout (`D9`, `S9`). `azure_clients.CostQuery` gets a token from
+  the same credential as every other client and posts over verified HTTPS.
+- **`instances` and `utilization` are two artifacts over one walk.** Both
+  Azure and GCP memoise the instance walk **keyed by subscription/project**,
+  because `utilization` measures what `instances` found. Two consequences:
+  never make the memo bare (v1's GCP collector kept a module-level list, so a
+  second project inherited the first's metrics — `D5`), and never reorder
+  `models.CLOUD_ARTIFACTS` so `utilization` precedes `instances`, or it skips
+  with "instances were not collected". A test pins that order.
+- **Windows are computed per call.** v1's GCP collector built its
+  `TimeInterval` from `time.time()` at *module* scope, so "the last 30 days"
+  was measured from whenever the module was imported — process start, in
+  ATD's worker.
+- **Enumerate zones and regions from the API.** GCP's `aggregated_list`
+  returns every zone's instances in one paginated walk; v1 looped a 114-line
+  hardcoded zone list, which never covered a new zone and paid a call for
+  every dead one.
+- **Unknown is not empty here either.** An Azure storage account whose
+  container list could not be read, and a GCP bucket whose IAM policy could
+  not be read, both report `public: None` — `False` would assert the thing is
+  definitely not public.
+- **`user_activity` is narrower than it sounds, on both clouds.** Azure's
+  Activity Log is control-plane operations only; **Entra ID sign-in logs need
+  Microsoft Graph**, which is not a dependency, so the rows say so rather than
+  implying a complete sign-in history. GCP's audit log needs
+  **`google-cloud-logging`**, which is deliberately *not* a dependency — it
+  pulls in four more packages including `opentelemetry-api`, and a low-trust
+  agent should not carry a telemetry stack it does not use. Absent it, the
+  artifact skips naming the package.
+- **A GCP load balancer is not one object.** The forwarding rule is its
+  address and port and is the enumerable half that carries the `id` ATD
+  upserts on; the target proxy behind it decides the protocol.
